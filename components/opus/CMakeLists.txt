@@ -73,4 +73,14 @@ if(NOT CMAKE_BUILD_EARLY_EXPANSION)
         HAVE_LRINTF
         OPUS_BENCH_STAGE_PROFILE
     )
+
+    # Instruction-ordering experiment (applies to the Opus component only).
+    #   -freorder-blocks   lay out basic blocks so likely paths fall through
+    #   -fsched-pressure   make the scheduler account for register pressure (fewer spills)
+    # These change code layout and order, not integer math, so the output hash must not change.
+    # To revert, delete this block.
+    target_compile_options(${COMPONENT_LIB} PRIVATE
+        -freorder-blocks
+        -fsched-pressure
+    )
 endif()

@@ -3,7 +3,9 @@
 
 Setup (once):   python -m pip install pyserial miniaudio
 Firmware:       idf.py -DAPP_MODE=stream build flash   (close any serial monitor afterwards)
-Run:            python tools/stream_mp3.py path/to/song.mp3 [--port COM6]
+Run:            python tools/stream_mp3.py path/to/song.mp3 [--port PORT]
+                PORT is /dev/cu.usbserial-0001 on macOS, COM6 on Windows. If omitted, the script uses
+                idf.port from .vscode/settings.json, then ESPPORT, then looks for a CP210x USB bridge.
 
 The MP3 is decoded and resampled on the PC to 16 kHz mono 16-bit, cut into 20 ms frames, and
 sent with a credit window so both ESP32 cores stay busy. Output (in out/):
@@ -164,15 +166,49 @@ def write_ogg_opus(path, packets, real_samples):
             seqno += 1
 
 
+USB_VID_PID = (0x10C4, 0xEA60)   # Silicon Labs CP210x USB to UART bridge, the board's USB-serial chip
+
+
+def callout_port(port):
+    """macOS lists each USB serial adapter twice, as /dev/tty.NAME and /dev/cu.NAME. Use the cu.*
+    node: it is the one meant for outgoing connections (tty.* is for dial-in)."""
+    if sys.platform == "darwin" and port.startswith("/dev/tty."):
+        return "/dev/cu." + port[len("/dev/tty."):]
+    return port
+
+
+def find_cp210x_port():
+    """Return the port of a connected CP210x bridge, or None. Needs pyserial."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return None
+    # The same adapter can appear under two names on macOS (cu.usbserial-* and cu.SLAB_USBtoUART).
+    # Sort so the choice is deterministic: cu.usbserial-* first.
+    ports = sorted((p.device for p in list_ports.comports() if (p.vid, p.pid) == USB_VID_PID),
+                   key=lambda d: ("usbserial" not in d, d))
+    return ports[0] if ports else None
+
+
 def default_port():
+    """Used when --port is not given: idf.port, then ESPPORT, then auto-detect a CP210x."""
+    candidates = []
     settings = PROJECT_DIR / ".vscode" / "settings.json"
     try:
         m = re.search(r'"idf\.port"\s*:\s*"([^"]+)"', settings.read_text(encoding="utf-8"))
         if m:
-            return m.group(1)
+            candidates.append(m.group(1))
     except OSError:
         pass
-    return os.environ.get("ESPPORT")
+    if os.environ.get("ESPPORT"):
+        candidates.append(os.environ["ESPPORT"])
+    for port in candidates:
+        port = callout_port(port)
+        # On macOS/Linux a configured path that does not exist (for example COM6 copied from a
+        # Windows machine) cannot be opened, so skip it. Windows names cannot be checked this way.
+        if os.name == "nt" or os.path.exists(port):
+            return port
+    return find_cp210x_port()
 
 
 def load_mp3(path):
@@ -207,7 +243,11 @@ def open_port(port, baud):
     ser.write_timeout = 5
     ser.dtr = False   # try not to reset the board when the port opens
     ser.rts = False
-    ser.open()
+    try:
+        ser.open()
+    except serial.SerialException as e:
+        sys.exit("Cannot open %s: %s\nClose any serial monitor first, and check the port name "
+                 "(macOS: ls /dev/cu.*; Windows: Device Manager)." % (port, e))
     return ser
 
 
@@ -313,21 +353,26 @@ def stream(ser, pcm, window):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mp3", type=Path, help="input .mp3 file")
-    ap.add_argument("--port", default=default_port(), help="serial port (default: idf.port from .vscode/settings.json, then ESPPORT)")
+    ap.add_argument("--port", default=None,
+                    help="serial port, e.g. /dev/cu.usbserial-0001 (macOS) or COM6 (Windows). Default: "
+                         "idf.port from .vscode/settings.json, then ESPPORT, then auto-detect a CP210x")
     ap.add_argument("--baud", type=int, default=460800, help="link speed after the handshake (CP2102 max is 1000000)")
     ap.add_argument("--bitrate", type=int, default=20000, help="Opus target bitrate in bps")
     ap.add_argument("--complexity", type=int, default=0, help="Opus complexity 0-10")
     ap.add_argument("--out", type=Path, default=OUTPUT_DIR, help="output directory")
     args = ap.parse_args()
-    if not args.port:
-        sys.exit("No serial port: pass --port COMx (or set idf.port / ESPPORT)")
+    port = args.port or default_port()
+    if not port:
+        sys.exit("No serial port found: pass --port (e.g. /dev/cu.usbserial-0001 on macOS, COM6 on "
+                 "Windows), or set idf.port / ESPPORT")
 
     pcm, real_samples = load_mp3(args.mp3)
     nframes = len(pcm) // FRAME_BYTES
     audio_s = nframes * FRAME_SAMPLES / SAMPLE_RATE
     print("%s: %d frames, %.1f s of audio at %d Hz mono" % (args.mp3.name, nframes, audio_s, SAMPLE_RATE))
 
-    ser = open_port(args.port, BOOT_BAUD)
+    print("Serial port: %s" % port)
+    ser = open_port(port, BOOT_BAUD)
     try:
         window = handshake(ser, args.baud, args.bitrate, args.complexity)
         print("Linked at %d baud, window %d frames. Streaming..." % (ser.baudrate, window))
@@ -351,9 +396,10 @@ def main():
     write_ogg_opus(opus_path, packets, real_samples)
     csv_path = args.out / (stem + ".cycles.csv")
     with open(csv_path, "w") as f:
-        f.write("frame,bytes,encode_cycles\n")
+        f.write("frame,bytes,toc_config,encode_cycles\n")
         for i, (p, c) in enumerate(zip(packets, cycles)):
-            f.write("%d,%d,%d\n" % (i, len(p), c))
+            toc_config = (p[0] >> 3) if p else 255
+            f.write("%d,%d,%d,%d\n" % (i, len(p), toc_config, c))
 
     print("\nIntegrity           : %s (frames %d/%d, bytes %d/%d, hash board 0x%08X vs PC 0x%08X)" %
           ("OK" if ok else "MISMATCH", frames, nframes, total_bytes, received_bytes, board_hash, pc_hash))

@@ -3,7 +3,7 @@
 #   idf.py -DAPP_MODE=stream build                -> stream_main.c + stream_codec.c
 # CMake remembers APP_MODE in its cache, so pass it again when switching back.
 if(NOT DEFINED APP_MODE)
-    set(APP_MODE "benchmark")
+    set(APP_MODE "stream")
 endif()
 
 if(APP_MODE STREQUAL "stream")
