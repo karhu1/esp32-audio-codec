@@ -9,13 +9,24 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 0.4.1
+  espressif/ccomp_timer:
+    component_hash: 37fc2784abd4677b2982baa3dbf9b8d5b1a1266b98a3563ebff7e88ff7e66a87
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.0.0~1
   idf:
     source:
       type: idf
     version: 6.1.0
 direct_dependencies:
 - esphome/micro-opus
+- espressif/ccomp_timer
 - idf
-manifest_hash: d504b737a5eb273a01ced35bbd8928b4962b2e61fea047f4f64e6dd6635dcda5
+manifest_hash: 1b9d7222ca6e9839080a908a7651ad5129d454bf8f8915d727965db7a7668514
 target: esp32
 version: 3.0.0
