@@ -31,6 +31,7 @@
 #include "esp_rom_sys.h"    // esp_rom_get_cpu_ticks_per_us()
 #include "esp_timer.h"      // esp_timer_get_time()
 #include "esp_heap_caps.h"  // heap_caps_get_free_size()
+#include "ccomp_timer.h"
 #include "opus.h"
 #include "opus_bench_profile.h"
 
@@ -97,6 +98,9 @@ typedef struct {
     uint32_t timed_frames, total_bytes;
     uint32_t silk, hybrid, celt;
     uint32_t hash;
+    uint64_t cache_adjusted_us;
+    uint32_t cache_adjusted_frames;
+    uint32_t cache_timer_failures;
     bool     deterministic;
     int      enc_size;
     size_t   heap_used;
@@ -222,6 +226,21 @@ static void print_memory_record(int complexity, const char *stage,
            (unsigned)snapshot->stack_unused);
 }
 
+/* Keep the existing cycle bracket around opus_encode(), and separately get
+ * Espressif's cache-adjusted elapsed time for the same call. ccomp_timer reports
+ * adjusted time, not cache hit/miss counts. */
+static int opus_encode_cache_timed(OpusEncoder *enc, const int16_t *in,
+                                   uint32_t *cycles, int64_t *cache_adjusted_us)
+{
+    esp_err_t start_err = ccomp_timer_start();
+    uint32_t t0 = esp_cpu_get_cycle_count();
+    int n = opus_encode(enc, in, FRAME_SAMPLES, g_pkt, (opus_int32)sizeof(g_pkt));
+    uint32_t t1 = esp_cpu_get_cycle_count();
+    *cache_adjusted_us = (start_err == ESP_OK) ? ccomp_timer_stop() : -1;
+    *cycles = t1 - t0;
+    return n;
+}
+
 /* Delimited JSON Lines block: monitor noise outside the markers is ignored. */
 static void print_machine_results(const uint32_t cpu_mhz)
 {
@@ -243,9 +262,14 @@ static void print_machine_results(const uint32_t cpu_mhz)
                    ",\"max_cycles\":%" PRIu32 ",\"worst_frame\":%" PRIu32
                    ",\"total_bytes\":%" PRIu32 ",\"silk_frames\":%" PRIu32
                    ",\"hybrid_frames\":%" PRIu32 ",\"celt_frames\":%" PRIu32
+                   ",\"cache_adjusted_us_total\":%" PRIu64
+                   ",\"cache_adjusted_frames\":%" PRIu32
+                   ",\"cache_timer_failures\":%" PRIu32
                    ",\"hash\":\"0x%08" PRIX32 "\",\"deterministic\":%s",
                    r->min_cycles, r->avg_cycles, r->max_cycles, r->worst_frame,
-                   r->total_bytes, r->silk, r->hybrid, r->celt, r->hash,
+                   r->total_bytes, r->silk, r->hybrid, r->celt,
+                   r->cache_adjusted_us, r->cache_adjusted_frames,
+                   r->cache_timer_failures, r->hash,
                    r->deterministic ? "true" : "false");
         }
         printf("}\n");
@@ -318,9 +342,17 @@ static void run_config(int complexity, result_t *r)
         for (int f = 0; f < NUM_FRAMES; f++) {
             const int16_t *in = &g_pcm[f * FRAME_SAMPLES];
 
-            uint32_t t0 = esp_cpu_get_cycle_count();
-            int n = opus_encode(enc, in, FRAME_SAMPLES, g_pkt, (opus_int32)sizeof(g_pkt));
-            uint32_t t1 = esp_cpu_get_cycle_count();
+            uint32_t cycles = 0;
+            int64_t cache_adjusted_us = -1;
+            int n;
+            if (pass >= 0) {
+                n = opus_encode_cache_timed(enc, in, &cycles, &cache_adjusted_us);
+            } else {
+                uint32_t t0 = esp_cpu_get_cycle_count();
+                n = opus_encode(enc, in, FRAME_SAMPLES, g_pkt, (opus_int32)sizeof(g_pkt));
+                uint32_t t1 = esp_cpu_get_cycle_count();
+                cycles = t1 - t0;
+            }
 
             if (n < 0) {
                 printf("opus_encode failed (complexity %d): %s\n", complexity, opus_strerror(n));
@@ -330,13 +362,18 @@ static void run_config(int complexity, result_t *r)
             hash = fnv1a(hash, g_pkt, n);
 
             if (pass >= 0) {
-                uint32_t cycles = t1 - t0;          // unsigned math handles counter wraparound
                 if (cycles < r->min_cycles) r->min_cycles = cycles;
                 if (cycles > r->max_cycles) { r->max_cycles = cycles; r->worst_frame = (uint32_t)f; }
                 sum_cycles += cycles;
                 g_frame_cycle_sum[f] += cycles;
                 r->timed_frames++;
                 r->total_bytes += (uint32_t)n;
+                if (cache_adjusted_us >= 0) {
+                    r->cache_adjusted_us += (uint64_t)cache_adjusted_us;
+                    r->cache_adjusted_frames++;
+                } else {
+                    r->cache_timer_failures++;
+                }
 
                 int config = g_pkt[0] >> 3;         // Opus TOC byte: 0-11 SILK, 12-15 hybrid, 16-31 CELT
                 if (config < 12)      r->silk++;
@@ -627,7 +664,7 @@ static void run_baseline_repeats(const uint32_t cpu_mhz)
            SAMPLE_RATE_HZ, FRAME_MS, BENCH_BITRATE);
     printf("Per run    : 1 warm-up pass + %d timed passes of %d frames\n", NUM_PASSES, NUM_FRAMES);
     printf("Note       : Opus stage-profile hooks are compiled in (components/opus/CMakeLists.txt)\n");
-    printf("run, avg_cycles, min_cycles, max_cycles, hash, deterministic\n");
+    printf("run, avg_cycles, min_cycles, max_cycles, raw_avg_us_per_frame, cache_adjusted_avg_us_per_frame, estimated_stall_compensation_us_per_frame, timer_failures, hash, deterministic\n");
 
     for (int i = 0; i < BASELINE_RUNS; i++) {
         result_t r;
@@ -641,8 +678,14 @@ static void run_baseline_repeats(const uint32_t cpu_mhz)
         if (r.max_cycles > overall_max) overall_max = r.max_cycles;
         if (r.hash != BASELINE_HASH_C0) all_match = false;
         if (!r.deterministic) all_det = false;
-        printf("%d, %" PRIu32 ", %" PRIu32 ", %" PRIu32 ", 0x%08" PRIX32 ", %s\n",
-               i, r.avg_cycles, r.min_cycles, r.max_cycles, r.hash,
+        double raw_us = (double)r.avg_cycles / cpu_mhz;
+        double adjusted_us = r.cache_adjusted_frames > 0
+                           ? (double)r.cache_adjusted_us / r.cache_adjusted_frames : -1.0;
+        double stall_compensation_us = r.cache_adjusted_frames > 0
+                                     ? raw_us - adjusted_us : -1.0;
+        printf("%d, %" PRIu32 ", %" PRIu32 ", %" PRIu32 ", %.2f, %.2f, %.2f, %" PRIu32 ", 0x%08" PRIX32 ", %s\n",
+               i, r.avg_cycles, r.min_cycles, r.max_cycles, raw_us, adjusted_us,
+               stall_compensation_us, r.cache_timer_failures, r.hash,
                r.deterministic ? "yes" : "NO");
         vTaskDelay(pdMS_TO_TICKS(50));   // let other tasks and the watchdog run between runs
     }
@@ -683,6 +726,8 @@ static void bench_task(void *arg)
     (void)arg;
     const uint32_t cpu_mhz = esp_rom_get_cpu_ticks_per_us();   // real clock, read at run time
     const float budget_us  = (float)(FRAME_MS * 1000);
+
+    printf("Cache measurement: Espressif cache-compensated timer per timed encode\n");
 
     printf("\nOpus benchmark v2 starting (libopus %s)...\n", opus_get_version_string());
     printf("Generating test signal...\n");

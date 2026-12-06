@@ -906,3 +906,170 @@ recorded here; the default baud rate in `tools/stream_mp3.py` was then changed t
 - Listening results: the user reported that the 5 s output plays; no quality notes were
   recorded for the conversation or song output.
 - `idf.py size` output, free IRAM, and the per-frame CSV contents for the stream builds.
+
+## 2026-12-06: Compiler-flags build with cache-compensated timing
+
+Conditions shown in the run: ESP32, 240 MHz, `-O2`, fixed-point Opus, 16 kHz mono,
+20 ms frames, VOIP/voice, 20 kbps VBR, synthetic speech-like regression input, SILK
+encode path in IRAM, and Opus stage-profile hooks compiled in. The firmware reported
+`libopus unknown-fixed`; the run capture did not include the boot/build timestamp or
+`idf.py size` output. This is the compiler-flags build with Espressif's Cache Compensated
+Timer instrumentation. The Opus component has `-freorder-blocks` and `-fsched-pressure`
+as introduced in `8b47dd5`.
+
+The timer completed all timed encodes with zero reported failures. Its cache-adjusted
+elapsed time is an estimate that accounts for instruction and data cache-miss stall time;
+it is not a count of cache hits or misses. For the repeated complexity-0 runs, the raw
+average was 4,407.5 us/frame and the cache-adjusted average was 3,018.81 us/frame, a
+reported compensation of about 1,388.7 us/frame (31.5% of raw time). This estimate
+includes timer boundary overhead and should be treated as a cache-stall estimate, not an
+exact cache counter.
+
+### Complexity-0 repeated baseline
+
+| Metric | Result |
+|---|---:|
+| Timed frames per run | 250 (5 passes x 50 frames) |
+| Median of 10 run-average cycle counts | 1,057,803 cycles/frame |
+| Run-average range | 1,057,803–1,057,812 cycles/frame |
+| Mean ± standard deviation | 1,057,804 ± 3 cycles/frame |
+| Fastest / slowest frame across runs | 847,607 / 1,204,837 cycles |
+| Raw average / cache-adjusted average | 4,407.5 / 3,018.81 us/frame |
+| Estimated cache-stall compensation | 1,388.7 us/frame; 31.5% of raw time |
+| Cache timer failures | 0 |
+| Output hash | `0x317FC6D7` on every run; matches reference |
+
+The repeated-run median is about 1.1% above the recorded IRAM baseline median of
+1,046,666 cycles/frame, within the documented 1–2% build-layout sensitivity. The worst
+frame was 1,204,837 cycles, close to the recorded baseline worst frame of 1,208,071.
+Because compiler flags, timer instrumentation, and build layout differ from the earlier
+baseline, this result does not establish a compiler-flags speedup or slowdown. The
+unchanged hash confirms bit-identical output for the synthetic regression input.
+
+### Complexity sweep
+
+| Complexity | Min cycles/frame | Average cycles/frame | Max cycles/frame | Hash | Deterministic | Cache-adjusted total / frames |
+|---:|---:|---:|---:|:---|:---:|---:|
+| 0 | 850,481 | 1,060,169 | 1,205,791 | `0x317FC6D7` | yes | 755,714 us / 250 |
+| 2 | 1,357,247 | 1,564,764 | 1,729,717 | `0xE56B6272` | yes | 1,141,780 us / 250 |
+| 5 | 2,042,110 | 2,299,701 | 2,453,596 | `0x2550DE12` | yes | 1,884,751 us / 250 |
+| 10 | 4,469,363 | 4,792,614 | 4,938,247 | `0x8949A3CB` | yes | 3,309,423 us / 250 |
+
+The complexity-10 maximum exceeded the 20 ms frame budget at 240 MHz (20,576 us); this
+is comparison data, not an acceptance criterion. The run reported a complexity-0
+stage-profile Opus frame-processing total of 1,019,353 cycles. Parent and child profile
+totals overlap as described in the profiling sections above.
+
+## Cross-version benchmark findings: standardized versions (2026-12-06)
+
+This file summarizes the standardized measurements for Micro-Opus at `5f1bf33`, the initial Opus component at `674dd0a`, and the current IRAM/compiler-flags build. Captured run logs and detailed measurements are recorded in the sections above. Measurements from different builds are not automatically controlled comparisons: code placement, compiler options, instrumentation, and layout can shift cycle counts.
+
+### Version comparison
+
+| Opus version / build | Measurement | Complexity-0 result | Output hash | Main qualification |
+|---|---|---:|:---|:---|
+| Micro-Opus, commit `5f1bf33` | Standardized v2 harness, cache timer, 10 repeated runs | **1,912,769-cycle median**; 1,911,987-1,912,776 range | `0x317FC6D7` on every run | Locked Micro-Opus 0.4.1; non-thread-safe 60 KB pseudostack; Xtensa optimizations enabled |
+| Initial Opus component, commit `674dd0a` | Standardized v2 harness, cache-compensated timer, 10 repeated runs | **2,077,413-cycle median**; 2,076,144-2,078,629 range | `0x317FC6D7` on every run | SILK path remains flash-resident; stage profiling unavailable; dual-core handoff omitted |
+| Current IRAM/compiler-flags build, recorded 2026-12-06 | Repeated v2 harness with cache-compensated timer | **1,057,803-cycle median**; 1,057,803-1,057,812 range | `0x317FC6D7` on every run | IRAM placement and compiler flags differ from the historical component build; exact flashed ELF identity was not captured |
+
+All three versions in this summary use the standardized benchmark harness. The full historical archive retains earlier exploratory runs.
+
+### Micro-Opus standardized run: `5f1bf33`
+
+The run used the standardized v2 harness on the initial Micro-Opus project commit `5f1bf33cc8cc7df635cf83b56fb6c5d5d3fe49ff`, with the dependency lock pinning `esphome/micro-opus` to 0.4.1. The library reported `libopus 1.4-fixed`. Conditions were 240 MHz, `-O2`, 4 MB flash, fixed-point Opus, 16 kHz mono, 20 ms frames, VOIP, forced voice signal, 20 kbps VBR, deterministic synthetic input, 5 passes of 50 frames per complexity, and 10 repeated complexity-0 runs.
+
+The board has no PSRAM. Micro-Opus 0.4.1's thread-safe pseudostack allocator can place scratch memory in IRAM because it requests internal memory without requiring `MALLOC_CAP_8BIT`; the initial run panicked on its first encode. This successful run used the non-thread-safe pseudostack with a 60,000-byte scratch buffer. That is suitable for this single-encoder benchmark and avoids the affected thread-local allocation path.
+
+| Metric | Complexity 0 result |
+|---|---:|
+| Median of 10 run averages | 1,912,769 cycles/frame (7,969.9 us) |
+| Run-average range | 1,911,987-1,912,776 cycles/frame (0.04% spread) |
+| Mean and standard deviation | 1,912,694 +/- 248 cycles/frame |
+| Fastest / slowest observed frame | 1,523,814 / 2,136,792 cycles |
+| Cache-adjusted elapsed time, repeated runs | about 2,898.90 us/frame |
+| Raw minus cache-adjusted average | about 5,070.97 us/frame (63.7% of raw elapsed time) |
+| Cache timer failures | 0 |
+| Bitstream hash | `0x317FC6D7`, matching the reference on every run |
+
+The cache-adjusted value is Espressif's cache-compensated elapsed-time estimate, not a cache hit or miss count. The difference from raw time is an estimate, not a direct hardware counter. Stage profiling is unavailable for this historical codec revision. The dual-core handoff test was omitted.
+
+Complexity sweep from the same run:
+
+| Complexity | Average cycles/frame | Maximum cycles/frame | Cache-adjusted total / timed frames | Hash | 20 ms deadline |
+|---:|---:|---:|---:|:---|:---:|
+| 0 | 1,909,187 | 2,132,856 | 725,074 us / 250 | `0x317FC6D7` | Pass |
+| 2 | 2,365,329 | 2,621,394 | 1,115,107 us / 250 | `0xE56B6272` | Pass |
+| 5 | 3,163,653 | 3,406,650 | 1,882,691 us / 250 | `0x2550DE12` | Pass |
+| 10 | 4,172,285 | 4,409,550 | 2,926,820 us / 250 | `0x8949A3CB` | Pass |
+
+The encoder state was 15,228 bytes; creation used 15,364 bytes of heap. At the end of the run, free heap was 186,972 bytes (minimum 171,524), and 20,868 bytes of the 24,576-byte benchmark task stack were unused.
+
+### Initial Opus component run: `674dd0a`
+
+The run used the committed benchmark harness on the exact historical Opus component revision `674dd0a6b869ac0caa438c917708a3b5e19f2996`. The harness integration added the cache timer and common synthetic-input measurements while retaining that revision's Opus sources and component build settings.
+
+Conditions: ESP32 at 240 MHz, `-O2`, fixed-point Opus, 16 kHz mono, 20 ms frames, VOIP, forced voice signal, 20 kbps VBR, deterministic synthetic input, 5 passes of 50 frames per complexity, and 10 repeated complexity-0 runs. The run reported `libopus unknown-fixed`.
+
+| Metric | Complexity 0 result |
+|---|---:|
+| Median of 10 run averages | 2,077,413 cycles/frame (8,655.9 us) |
+| Run-average range | 2,076,144-2,078,629 cycles/frame (0.12% spread) |
+| Mean and standard deviation | 2,077,408 +/- 1,287 cycles/frame |
+| Fastest / slowest observed frame | 1,653,429 / 2,325,231 cycles |
+| Cache-adjusted elapsed time, repeated runs | about 3,298.84 us/frame |
+| Difference between raw and cache-adjusted averages | about 5,357 us/frame (61.9% of raw elapsed time) |
+| Cache timer failures | 0 |
+| Bitstream hash | `0x317FC6D7`, matching the reference on every run |
+
+The cache-adjusted value is Espressif's cache-compensated elapsed-time estimate; it is not a cache hit or miss count. The difference from raw time is an estimate of time attributed to cache stalls and timer behavior, not a direct hardware counter. The encoder remained deterministic and the output hash did not change.
+
+Complexity sweep from the same run:
+
+| Complexity | Average cycles/frame | Maximum cycles/frame | Cache-adjusted total / timed frames | Hash | 20 ms deadline |
+|---:|---:|---:|---:|:---|:---:|
+| 0 | 2,072,715 | 2,321,379 | 823,801 us / 250 | `0x317FC6D7` | Pass |
+| 2 | 2,619,234 | 2,899,053 | 1,303,966 us / 250 | `0xE56B6272` | Pass |
+| 5 | 3,571,274 | 3,846,639 | 2,210,116 us / 250 | `0x2550DE12` | Pass |
+| 10 | 7,257,568 | 7,560,753 | 4,025,483 us / 250 | `0x8949A3CB` | Fail |
+
+Complexity 10 is comparison data, not an optimization acceptance target. The baseline encoder state was 29,236 bytes; encoder creation used 29,700 bytes of heap. The task used 24,576 bytes of stack, with 20,724 bytes reported unused after the run. Stage profiling was unavailable because that historical codec revision predates the profiling hooks.
+
+### Current IRAM/compiler-flags run: 2026-12-06
+
+This run used the current Opus component with the SILK fixed-point encode path placed in IRAM and the compiler flags introduced in commit `8b47dd5` (`-freorder-blocks` and `-fsched-pressure`). Conditions were 240 MHz, `-O2`, fixed-point Opus, 16 kHz mono, 20 ms frames, VOIP, forced voice signal, 20 kbps VBR, deterministic synthetic input, 5 passes of 50 frames per complexity, and 10 repeated complexity-0 runs. Stage-profile hooks were compiled in. The firmware reported `libopus unknown-fixed`; the exact flashed ELF identity, build timestamp, and `idf.py size` output were not captured.
+
+| Metric | Complexity 0 result |
+|---|---:|
+| Median of 10 run averages | 1,057,803 cycles/frame (4,407.5 us raw) |
+| Run-average range | 1,057,803-1,057,812 cycles/frame |
+| Mean and standard deviation | 1,057,804 +/- 3 cycles/frame |
+| Fastest / slowest observed frame | 847,607 / 1,204,837 cycles |
+| Cache-adjusted elapsed time, repeated runs | about 3,018.81 us/frame |
+| Estimated cache-stall compensation | about 1,388.7 us/frame (31.5% of raw elapsed time) |
+| Cache timer failures | 0 |
+| Bitstream hash | `0x317FC6D7`, matching the reference on every run |
+
+The cache-adjusted value is Espressif's cache-compensated elapsed-time estimate, not a cache hit or miss count. The compensation is an estimate rather than a direct hardware counter.
+
+Complexity sweep from the same run:
+
+| Complexity | Minimum cycles/frame | Average cycles/frame | Maximum cycles/frame | Cache-adjusted total / 250 frames | Hash | 20 ms deadline |
+|---:|---:|---:|---:|---:|:---|:---:|
+| 0 | 850,481 | 1,060,169 | 1,205,791 | 755,714 us | `0x317FC6D7` | Pass |
+| 2 | 1,357,247 | 1,564,764 | 1,729,717 | 1,141,780 us | `0xE56B6272` | Pass |
+| 5 | 2,042,110 | 2,299,701 | 2,453,596 | 1,884,751 us | `0x2550DE12` | Pass |
+| 10 | 4,469,363 | 4,792,614 | 4,938,247 | 3,309,423 us | `0x8949A3CB` | Fail |
+
+Complexity 10 is comparison data, not an optimization target; its maximum frame took 20,576 us and exceeded the 20 ms deadline. The complexity-0 SILK/Opus frame-processing stage-profile total was 1,019,353 cycles.
+
+### Findings across versions
+
+- The complexity-0 bitstream hash is `0x317FC6D7` for the standardized Micro-Opus, `674dd0a`, and current IRAM/compiler-flags runs. This confirms identical encoded bytes for the deterministic regression input in those runs.
+- In the standardized runs, Micro-Opus averaged 1,912,769 cycles/frame versus 2,077,413 for the initial Opus component, about 7.9% fewer cycles. This is not a source-only comparison: Micro-Opus enables Xtensa optimizations, and its pseudostack allocation mode differs. The hash confirms output identity, but timing cannot be attributed to source revision alone.
+- The `674dd0a` component run averaged about 2.08 million cycles/frame. The current IRAM/compiler-flags run averaged about 1.06 million cycles/frame. The component revision used its historical flash-resident placement, while the current build places the SILK encode path in IRAM. Treat this as a combined build and placement difference, not a source-revision-only effect.
+- Cache-adjusted elapsed time was about 3.30 ms/frame on the flash-resident component run and 3.02 ms/frame on the current IRAM/compiler-flags run. This suggests a smaller difference in compensated compute time than the raw cycle counts imply. The timer estimate has limitations, and compiler flags and build layouts were not held fully constant, so this is observational evidence rather than an isolated attribution.
+- The component run's 0.12% within-boot spread is small. It is well below the recorded 1-2% build-to-build layout sensitivity, so small differences between revisions should not be treated as optimization wins without a controlled build comparison.
+
+### Remaining comparison limits
+
+The three target revisions have standardized harness results. Their build settings still differ in codec component configuration, code placement, and compiler flags. These measurements preserve the behavior of each version; they do not isolate source changes under an identical compiler and memory configuration. For the current IRAM/compiler-flags run, the exact firmware ELF identity, build timestamp, and `idf.py size` output were not captured. Small build-to-build differences should also be interpreted in light of the recorded 1-2% layout sensitivity.
