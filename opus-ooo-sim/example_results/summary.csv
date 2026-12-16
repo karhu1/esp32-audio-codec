@@ -1,0 +1,23 @@
+workload,config,cycles,cpi,speedup_vs_inorder_mcu
+encode,inorder W1 static (baseline),126502121,1.1075,1.000
+encode,inorder W1 gshare,125147030,1.0956,1.011
+encode,inorder W2 gshare,86053893,0.7534,1.470
+encode,inorder W4 gshare,63230769,0.5536,2.001
+encode,ooo W1 rob64 gshare,116789055,1.0224,1.083
+encode,ooo W1 rob512 perfectBP,114225638,1.0000,1.107
+encode,ooo W2 rob64 gshare,61868770,0.5416,2.045
+encode,ooo W2 rob512 perfectBP,58232028,0.5098,2.172
+encode,ooo W4 rob128 gshare,37096509,0.3248,3.410
+encode,ooo W4 rob512 perfectBP,32487346,0.2844,3.894
+encode,dataflow limit,1011101,0.0089,125.113
+decode,inorder W1 static (baseline),7053361,1.1036,1.000
+decode,inorder W1 gshare,6940800,1.0860,1.016
+decode,inorder W2 gshare,4713282,0.7374,1.496
+decode,inorder W4 gshare,3638841,0.5693,1.938
+decode,ooo W1 rob64 gshare,6741658,1.0548,1.046
+decode,ooo W1 rob512 perfectBP,6391485,1.0000,1.104
+decode,ooo W2 rob64 gshare,3745301,0.5860,1.883
+decode,ooo W2 rob512 perfectBP,3294049,0.5154,2.141
+decode,ooo W4 rob128 gshare,2271301,0.3554,3.105
+decode,ooo W4 rob512 perfectBP,1777190,0.2781,3.969
+decode,dataflow limit,418612,0.0655,16.849

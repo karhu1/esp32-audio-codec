@@ -1,0 +1,7 @@
+traces/
+results/
+plots/
+opus/
+workload/build/
+emu/rvemu
+sim/tsim
